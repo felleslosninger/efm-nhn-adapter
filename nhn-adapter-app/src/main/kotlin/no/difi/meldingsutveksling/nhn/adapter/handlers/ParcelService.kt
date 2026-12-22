@@ -4,6 +4,7 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSObject
 import com.nimbusds.jose.util.X509CertChainUtils
 import java.io.InputStream
+import java.nio.file.FileSystemException
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.text.ParseException
@@ -109,8 +110,9 @@ class ParcelService(
                 )
             Dokumentpakke(asic, unpackedSize(asic, maxDokumentpakkeFiles, maxDokumentpakkeBytes))
         } catch (e: Exception) {
-            // The limits are reported as they are
-            if (e is ClientInputException || e is MessageTooLargeException) throw e
+            // The limits are reported as they are, and so is a failure to read the stored copy, a
+            // server fault
+            if (e is ClientInputException || e is MessageTooLargeException || e is FileSystemException) throw e
             throw ClientInputException("The dokumentpakke could not be decrypted and unpacked", e)
         }
     }
@@ -143,8 +145,9 @@ class ParcelService(
         try {
             asicParser.parse(dokumentpakke.asic, listener, validator)
         } catch (e: Exception) {
-            // The limits of the listener are reported as they are
-            if (e is ClientInputException || e is MessageTooLargeException) throw e
+            // The limits of the listener are reported as they are, and so is a failure to read the
+            // stored copy
+            if (e is ClientInputException || e is MessageTooLargeException || e is FileSystemException) throw e
             // The files read so far are only in the listener's memory, and are dropped with it
             throw ClientInputException(
                 if (signerRejected) "The dokumentpakke is not signed by the sender of the forretningsmelding"
