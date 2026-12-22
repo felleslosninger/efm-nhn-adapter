@@ -2,6 +2,7 @@ package no.difi.meldingsutveksling.nhn.adapter.handlers
 
 import io.swagger.v3.oas.annotations.Parameter
 import java.nio.charset.StandardCharsets
+import java.security.cert.X509Certificate
 import java.time.Duration
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -91,8 +92,8 @@ class OutHandler(
             val messageReference =
                 largeSendLimiter.limit(requestSize) { permitHeld ->
                     val multipartData = readMultipartData(request)
-                    val sbd =
-                        readStandardBusinessDocument(multipartData.requirePart(MultipartNames.FORRETNINGSMELDING))
+                    val (sbd, signer) =
+                        readForretningsmelding(multipartData.requirePart(MultipartNames.FORRETNINGSMELDING))
 
                     auditEntry
                         .attribute("type", sbd.type)
@@ -108,7 +109,7 @@ class OutHandler(
 
                     when (sbd.type) {
                         BusinessMessageType.DIALOGMELDING.type ->
-                            sendDialogmelding(sbd, sender, multipartData, permitHeld, clientContext)
+                            sendDialogmelding(sbd, signer, sender, multipartData, permitHeld, clientContext)
                         BusinessMessageType.DIALOGMELDING_KVITTERING.type ->
                             sendApplicationReceipt(sbd, auditEntry, clientContext)
                         else -> throw ClientInputException("Unsupported message type ${sbd.type}")
@@ -129,19 +130,25 @@ class OutHandler(
             throw UploadTimeoutException("The request was not received within ${maxUploadTime.toSeconds()} seconds")
         }
 
-    private suspend fun readStandardBusinessDocument(forretningsmelding: Part): StandardBusinessDocument {
+    /** The SBD, and the business certificate that signed it, which must also have signed the dokumentpakke. */
+    private data class Forretningsmelding(val sbd: StandardBusinessDocument, val signer: X509Certificate)
+
+    private suspend fun readForretningsmelding(forretningsmelding: Part): Forretningsmelding {
         // PartUtils.toString blocks until the whole part is read: not allowed on the event loop
         val jweToken = withContext(Dispatchers.IO) { PartUtils.toString(forretningsmelding) }
         val jwsObject = parcelService.decryptAndVerify(jweToken)
-        return try {
-            jsonMapper.readValue(jwsObject.payload.toString(), StandardBusinessDocument::class.java)
-        } catch (e: JacksonException) {
-            throw ClientInputException("Invalid forretningsmelding", e)
-        }
+        val sbd =
+            try {
+                jsonMapper.readValue(jwsObject.payload.toString(), StandardBusinessDocument::class.java)
+            } catch (e: JacksonException) {
+                throw ClientInputException("Invalid forretningsmelding", e)
+            }
+        return Forretningsmelding(sbd, parcelService.getSigningCertificate(jwsObject))
     }
 
     private suspend fun sendDialogmelding(
         sbd: StandardBusinessDocument,
+        signer: X509Certificate,
         sender: CommunicationParty,
         multipartData: MultiValueMap<String, Part>,
         permitHeld: Boolean,
@@ -156,7 +163,7 @@ class OutHandler(
 
         suspend fun send(): String =
             withContext(Dispatchers.IO) {
-                val documents = parcelService.getAttachments(received)
+                val documents = parcelService.getAttachments(received, signer)
                 val dialogmelding = readDialogmelding(documents, message.hoveddokument)
                 DialogmeldingDefaults.apply(dialogmelding, receiverParty)
 

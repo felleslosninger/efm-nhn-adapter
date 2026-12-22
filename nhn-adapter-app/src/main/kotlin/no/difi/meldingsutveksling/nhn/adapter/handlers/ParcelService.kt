@@ -4,10 +4,13 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSObject
 import com.nimbusds.jose.util.X509CertChainUtils
 import java.io.InputStream
+import java.nio.file.FileSystemException
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.text.ParseException
 import java.util.zip.ZipInputStream
 import no.difi.asic.SignatureMethod
+import no.difi.asic.SignerCertificateValidator
 import no.difi.commons.asic.jaxb.asic.AsicManifest
 import no.difi.meldingsutveksling.nhn.adapter.errors.ClientInputException
 import no.difi.meldingsutveksling.nhn.adapter.errors.MessageTooLargeException
@@ -89,24 +92,71 @@ class ParcelService(
 
     /**
      * Stores the encrypted dokumentpakke and checks the number of files in the ASiC and their size unpacked, before
-     * anything is kept in memory.
+     * anything is kept in memory. Only the sizes are used here: the files are read, and the signer checked, by
+     * [getAttachments].
+     *
+     * A dokumentpakke that cannot be decrypted (not CMS, not encrypted for the adapter, or tampered with) or unpacked
+     * (not a zip, or truncated) is an error in the client's request.
      */
     fun receiveDokumentpakke(dokumentpakke: Part): Dokumentpakke {
         val encryptedAsic = newTempResource()
         ResourceUtils.copy(dokumentpakke.content(), encryptedAsic)
 
-        // Decrypted each time it is read
-        val asic =
-            decryptCMSDocument.decrypt(
-                DecryptCMSDocument.Input.builder().resource(encryptedAsic).keystoreHelper(keystoreHelper).build()
-            )
-        return Dokumentpakke(asic, unpackedSize(asic, maxDokumentpakkeFiles, maxDokumentpakkeBytes))
+        return try {
+            // Decrypted each time it is read
+            val asic =
+                decryptCMSDocument.decrypt(
+                    DecryptCMSDocument.Input.builder().resource(encryptedAsic).keystoreHelper(keystoreHelper).build()
+                )
+            Dokumentpakke(asic, unpackedSize(asic, maxDokumentpakkeFiles, maxDokumentpakkeBytes))
+        } catch (e: Exception) {
+            // The limits are reported as they are, and so is a failure to open the stored copy, a
+            // server fault
+            if (e is ClientInputException || e is MessageTooLargeException || e is FileSystemException) throw e
+            throw ClientInputException("The dokumentpakke could not be decrypted and unpacked", e)
+        }
     }
 
-    fun getAttachments(dokumentpakke: Dokumentpakke): List<Document> =
-        LimitedAsicListener(maxDokumentpakkeFiles, maxDokumentpakkeBytes)
-            .also { asicParser.parse(dokumentpakke.asic, it) }
-            .documents()
+    /**
+     * Reads the files of the dokumentpakke, which must be signed by [sender]: the certificate that signed the
+     * forretningsmelding, already validated as a business certificate by [decryptAndVerify]. Integrasjonspunktet signs
+     * both with the same key.
+     *
+     * The ASiC is read before its signature is checked (see [AsicParser]), so the files are only held by the listener
+     * and returned once the signature is verified and the signer accepted. A signature that is invalid, or made by
+     * anyone but [sender], is an error in the client's request. So is any other failure of commons-asic to read the
+     * container: it is the client's input, and the library also fails with other runtime exceptions on a malformed
+     * manifest, or with an IOException (thrown unchecked) on a broken zip.
+     */
+    fun getAttachments(dokumentpakke: Dokumentpakke, sender: X509Certificate): List<Document> {
+        val listener = LimitedAsicListener(maxDokumentpakkeFiles, maxDokumentpakkeBytes)
+        // Remembers a rejected signer, rather than relying on the wording of the library's
+        // exception
+        var signerRejected = false
+        val acceptOnlySender = SignerCertificateValidator.acceptOnly(sender)
+        val validator = SignerCertificateValidator { certificate ->
+            try {
+                acceptOnlySender.validate(certificate)
+            } catch (e: CertificateException) {
+                signerRejected = true
+                throw e
+            }
+        }
+        try {
+            asicParser.parse(dokumentpakke.asic, listener, validator)
+        } catch (e: Exception) {
+            // The limits of the listener are reported as they are, and so is a failure to open the
+            // stored copy
+            if (e is ClientInputException || e is MessageTooLargeException || e is FileSystemException) throw e
+            // The files read so far are only in the listener's memory, and are dropped with it
+            throw ClientInputException(
+                if (signerRejected) "The dokumentpakke is not signed by the sender of the forretningsmelding"
+                else "The dokumentpakke is not a valid signed ASiC-E",
+                e,
+            )
+        }
+        return listener.documents()
+    }
 
     fun createAndEncryptAsic(certificate: X509Certificate, attachments: List<AsicEAttachable>): Resource =
         newTempResource().also {

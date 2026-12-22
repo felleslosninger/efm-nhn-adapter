@@ -42,8 +42,18 @@ object IntegrationTestEnvironment {
     }
 
     private fun createSelfSignedKeystore(): Path {
+        val keyStore = selfSignedKeyStore(KEYSTORE_ALIAS, KEYSTORE_PASSWORD, "CN=nhn-adapter-it, O=Digdir, C=NO")
+
+        return Files.createTempFile("nhn-adapter-it-", ".p12").also { path ->
+            path.toFile().deleteOnExit()
+            Files.newOutputStream(path).use { keyStore.store(it, KEYSTORE_PASSWORD.toCharArray()) }
+        }
+    }
+
+    /** A PKCS12 keystore with a new RSA key and a self-signed certificate for [subject], under [alias]. */
+    fun selfSignedKeyStore(alias: String, password: String, subject: String): KeyStore {
         val keyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
-        val name = X500Name("CN=nhn-adapter-it, O=Digdir, C=NO")
+        val name = X500Name(subject)
         val now = Instant.now()
         val certificate =
             JcaX509CertificateConverter()
@@ -59,15 +69,9 @@ object IntegrationTestEnvironment {
                         .build(JcaContentSignerBuilder("SHA256withRSA").build(keyPair.private))
                 )
 
-        val keyStore =
-            KeyStore.getInstance("PKCS12").apply {
-                load(null, null)
-                setKeyEntry(KEYSTORE_ALIAS, keyPair.private, KEYSTORE_PASSWORD.toCharArray(), arrayOf(certificate))
-            }
-
-        return Files.createTempFile("nhn-adapter-it-", ".p12").also { path ->
-            path.toFile().deleteOnExit()
-            Files.newOutputStream(path).use { keyStore.store(it, KEYSTORE_PASSWORD.toCharArray()) }
+        return KeyStore.getInstance("PKCS12").apply {
+            load(null, null)
+            setKeyEntry(alias, keyPair.private, password.toCharArray(), arrayOf(certificate))
         }
     }
 
