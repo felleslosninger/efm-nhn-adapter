@@ -4,6 +4,7 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSObject
 import com.nimbusds.jose.util.X509CertChainUtils
 import java.io.InputStream
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.text.ParseException
 import java.util.zip.ZipInputStream
@@ -112,26 +113,38 @@ class ParcelService(
      *
      * The ASiC is read before its signature is checked (see [AsicParser]), so the files are only held by the listener
      * and returned once the signature is verified and the signer accepted. A signature that is invalid, or made by
-     * anyone but [sender], is an error in the client's request.
+     * anyone but [sender], is an error in the client's request. So is any other failure of commons-asic to read the
+     * container: it is the client's input, and the library also fails with other runtime exceptions on a malformed
+     * manifest.
      */
     fun getAttachments(dokumentpakke: Dokumentpakke, sender: X509Certificate): List<Document> {
         val listener = LimitedAsicListener(maxDokumentpakkeFiles, maxDokumentpakkeBytes)
+        // Remembers a rejected signer, rather than relying on the wording of the library's
+        // exception
+        var signerRejected = false
+        val acceptOnlySender = SignerCertificateValidator.acceptOnly(sender)
+        val validator = SignerCertificateValidator { certificate ->
+            try {
+                acceptOnlySender.validate(certificate)
+            } catch (e: CertificateException) {
+                signerRejected = true
+                throw e
+            }
+        }
         try {
-            asicParser.parse(dokumentpakke.asic, listener, SignerCertificateValidator.acceptOnly(sender))
-        } catch (e: IllegalStateException) {
+            asicParser.parse(dokumentpakke.asic, listener, validator)
+        } catch (e: RuntimeException) {
+            // The limits of the listener are reported as they are
+            if (e is ClientInputException || e is MessageTooLargeException) throw e
             // The files read so far are only in the listener's memory, and are dropped with it
             throw ClientInputException(
-                if (e.isSignerNotAccepted()) "The dokumentpakke is not signed by the sender of the forretningsmelding"
+                if (signerRejected) "The dokumentpakke is not signed by the sender of the forretningsmelding"
                 else "The dokumentpakke is not a valid signed ASiC-E",
                 e,
             )
         }
         return listener.documents()
     }
-
-    /** commons-asic reports a signer that is not accepted as an [IllegalStateException] naming it "not accepted". */
-    private fun Throwable.isSignerNotAccepted(): Boolean =
-        generateSequence(this) { it.cause }.any { it.message?.contains("is not accepted") == true }
 
     fun createAndEncryptAsic(certificate: X509Certificate, attachments: List<AsicEAttachable>): Resource =
         newTempResource().also {
