@@ -5,6 +5,7 @@ import io.kotest.core.spec.style.DescribeSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
 import java.io.ByteArrayOutputStream
+import java.nio.file.NoSuchFileException
 import java.security.cert.X509Certificate
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -83,6 +84,17 @@ class GetAttachmentsTest :
 
                 shouldThrow<ClientInputException> { parcelService.getAttachments(truncated, sender.certificate) }
                     .message shouldBe "The dokumentpakke is not a valid signed ASiC-E"
+            }
+
+            it("passes on a failure to open the stored dokumentpakke, a server fault") {
+                val missing =
+                    object : ByteArrayResource(ByteArray(0)) {
+                        override fun getInputStream() = throw NoSuchFileException("dph-1.asic.cms")
+                    }
+
+                shouldThrow<NoSuchFileException> {
+                    parcelService.getAttachments(Dokumentpakke(missing, 0), sender.certificate)
+                }
             }
 
             it("reports the limits of the listener as they are") {
