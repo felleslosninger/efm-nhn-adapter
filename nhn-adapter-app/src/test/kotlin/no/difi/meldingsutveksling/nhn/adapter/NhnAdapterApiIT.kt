@@ -36,12 +36,15 @@ import java.util.Base64
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import java.util.stream.Stream
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import no.difi.asic.SignatureHelper
+import no.difi.asic.SignatureMethod
 import no.difi.meldingsutveksling.domain.sbdh.BusinessScope
 import no.difi.meldingsutveksling.domain.sbdh.DocumentIdentification
 import no.difi.meldingsutveksling.domain.sbdh.Scope
@@ -85,6 +88,8 @@ import no.difi.meldingsutveksling.nhn.adapter.model.serialization.jsonParser
 import no.difi.meldingsutveksling.nhn.adapter.mshconfiguration.MshConfigurationRepository
 import no.difi.meldingsutveksling.nhn.adapter.mshconfiguration.MshConfigurationService
 import no.difi.move.common.cert.KeystoreHelper
+import no.difi.move.common.dokumentpakking.CmsAlgorithm
+import no.difi.move.common.dokumentpakking.CreateCMSEncryptedAsice
 import no.difi.move.common.dokumentpakking.JsonWebEncryption
 import no.difi.move.common.dokumentpakking.PartUtils
 import no.difi.move.common.dokumentpakking.domain.Document
@@ -115,6 +120,7 @@ import no.nhn.msh.v3.model.GetBusinessDocumentResponse
 import no.nhn.msh.v3.model.GetMessageResponse as NhnMessage
 import no.nhn.msh.v3.model.PostAppRecRequest
 import no.nhn.msh.v3.model.PostMessageRequest
+import org.bouncycastle.cms.CMSAlgorithm
 import org.slf4j.LoggerFactory
 import org.springframework.boot.reactor.netty.NettyServerCustomizer
 import org.springframework.boot.test.context.SpringBootTest
@@ -122,6 +128,7 @@ import org.springframework.context.ApplicationContext
 import org.springframework.core.ResolvableType
 import org.springframework.core.codec.StringDecoder
 import org.springframework.core.io.ByteArrayResource
+import org.springframework.core.io.FileSystemResource
 import org.springframework.core.io.Resource
 import org.springframework.core.io.buffer.DataBufferUtils
 import org.springframework.core.io.buffer.DefaultDataBufferFactory
@@ -210,6 +217,7 @@ class NhnAdapterApiIT(
     private val largeSendLimiter: LargeSendLimiter,
     private val multipartTempFileSweeper: MultipartTempFileSweeper,
     private val keystoreHelper: KeystoreHelper,
+    private val createCmsEncryptedAsice: CreateCMSEncryptedAsice,
     private val jsonMapper: JsonMapper,
     private val applicationContext: ApplicationContext,
     private val serverCodecConfigurer: ServerCodecConfigurer,
@@ -278,6 +286,38 @@ class NhnAdapterApiIT(
                     ) + vedlegg,
                 )
                 .let { ByteArrayResource(it.contentAsByteArray) }
+
+        /** As [dokumentpakke], but the ASiC is signed by another key and certificate than the forretningsmelding. */
+        fun dokumentpakkeSignedByAnother(): Resource {
+            val password = "changeit"
+            val keyStore =
+                IntegrationTestEnvironment.selfSignedKeyStore("other", password, "CN=other-sender, O=Digdir, C=NO")
+            val encrypted = Files.createTempFile("nhn-adapter-it-", ".asic.cms")
+            try {
+                createCmsEncryptedAsice.createCmsEncryptedAsice(
+                    CreateCMSEncryptedAsice.Input.builder()
+                        .documents(
+                            Stream.of(
+                                Attachment(
+                                    DIALOGMELDING_FILENAME,
+                                    ByteArrayResource(dialogmeldingXml),
+                                    MimeType.valueOf("application/xml"),
+                                )
+                            )
+                        )
+                        .certificate(keystoreHelper.x509Certificate)
+                        .signatureMethod(SignatureMethod.CAdES)
+                        .signatureHelper(SignatureHelper(keyStore, "other", password))
+                        .keyEncryptionScheme(CmsAlgorithm.RSAES_OAEP)
+                        .cmsEncryptionAlgorithm(CMSAlgorithm.AES256_GCM)
+                        .build(),
+                    FileSystemResource(encrypted),
+                )
+                return ByteArrayResource(Files.readAllBytes(encrypted))
+            } finally {
+                Files.deleteIfExists(encrypted)
+            }
+        }
 
         fun outgoingMessage(sbd: StandardBusinessDocument, dokumentpakke: Resource? = null) =
             MultipartBodyBuilder()
@@ -1151,6 +1191,19 @@ class NhnAdapterApiIT(
                     )
                     .expectStatus()
                     .isBadRequest
+
+                coVerify(exactly = 0) { mshInternalClient.postMessage(any(), any()) }
+            }
+
+            it("returns 400 and sends nothing when the dokumentpakke is not signed by the sender") {
+                // The forretningsmelding is signed with the keystore of the test, the ASiC with
+                // another key
+                sendOutgoing(dialogmeldingSbd(UUID.randomUUID(), UUID.randomUUID()), dokumentpakkeSignedByAnother())
+                    .expectStatus()
+                    .isBadRequest
+                    .expectBody()
+                    .jsonPath("$.details")
+                    .isEqualTo("The dokumentpakke is not signed by the sender of the forretningsmelding")
 
                 coVerify(exactly = 0) { mshInternalClient.postMessage(any(), any()) }
             }
@@ -2162,7 +2215,10 @@ class NhnAdapterApiIT(
                 val documents =
                     parcelService
                         .getAttachments(
-                            parcelService.receiveDokumentpakke(parts.getValue(MultipartNames.DOKUMENTPAKKE))
+                            parcelService.receiveDokumentpakke(parts.getValue(MultipartNames.DOKUMENTPAKKE)),
+                            // The adapter signs the dokumentpakke it returns with its own
+                            // certificate
+                            keystoreHelper.x509Certificate,
                         )
                         .associateBy { it.filename }
                 documents.keys shouldContainExactlyInAnyOrder setOf(AttachmentNames.DIALOGMELDING, pdfName)

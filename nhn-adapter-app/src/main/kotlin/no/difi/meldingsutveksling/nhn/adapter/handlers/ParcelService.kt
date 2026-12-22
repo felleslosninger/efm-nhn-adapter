@@ -8,6 +8,7 @@ import java.security.cert.X509Certificate
 import java.text.ParseException
 import java.util.zip.ZipInputStream
 import no.difi.asic.SignatureMethod
+import no.difi.asic.SignerCertificateValidator
 import no.difi.commons.asic.jaxb.asic.AsicManifest
 import no.difi.meldingsutveksling.nhn.adapter.errors.ClientInputException
 import no.difi.meldingsutveksling.nhn.adapter.errors.MessageTooLargeException
@@ -89,7 +90,8 @@ class ParcelService(
 
     /**
      * Stores the encrypted dokumentpakke and checks the number of files in the ASiC and their size unpacked, before
-     * anything is kept in memory.
+     * anything is kept in memory. Only the sizes are used here: the files are read, and the signer checked, by
+     * [getAttachments].
      */
     fun receiveDokumentpakke(dokumentpakke: Part): Dokumentpakke {
         val encryptedAsic = newTempResource()
@@ -103,10 +105,33 @@ class ParcelService(
         return Dokumentpakke(asic, unpackedSize(asic, maxDokumentpakkeFiles, maxDokumentpakkeBytes))
     }
 
-    fun getAttachments(dokumentpakke: Dokumentpakke): List<Document> =
-        LimitedAsicListener(maxDokumentpakkeFiles, maxDokumentpakkeBytes)
-            .also { asicParser.parse(dokumentpakke.asic, it) }
-            .documents()
+    /**
+     * Reads the files of the dokumentpakke, which must be signed by [sender]: the certificate that signed the
+     * forretningsmelding, already validated as a business certificate by [decryptAndVerify]. Integrasjonspunktet signs
+     * both with the same key.
+     *
+     * The ASiC is read before its signature is checked (see [AsicParser]), so the files are only held by the listener
+     * and returned once the signature is verified and the signer accepted. A signature that is invalid, or made by
+     * anyone but [sender], is an error in the client's request.
+     */
+    fun getAttachments(dokumentpakke: Dokumentpakke, sender: X509Certificate): List<Document> {
+        val listener = LimitedAsicListener(maxDokumentpakkeFiles, maxDokumentpakkeBytes)
+        try {
+            asicParser.parse(dokumentpakke.asic, listener, SignerCertificateValidator.acceptOnly(sender))
+        } catch (e: IllegalStateException) {
+            // The files read so far are only in the listener's memory, and are dropped with it
+            throw ClientInputException(
+                if (e.isSignerNotAccepted()) "The dokumentpakke is not signed by the sender of the forretningsmelding"
+                else "The dokumentpakke is not a valid signed ASiC-E",
+                e,
+            )
+        }
+        return listener.documents()
+    }
+
+    /** commons-asic reports a signer that is not accepted as an [IllegalStateException] naming it "not accepted". */
+    private fun Throwable.isSignerNotAccepted(): Boolean =
+        generateSequence(this) { it.cause }.any { it.message?.contains("is not accepted") == true }
 
     fun createAndEncryptAsic(certificate: X509Certificate, attachments: List<AsicEAttachable>): Resource =
         newTempResource().also {
