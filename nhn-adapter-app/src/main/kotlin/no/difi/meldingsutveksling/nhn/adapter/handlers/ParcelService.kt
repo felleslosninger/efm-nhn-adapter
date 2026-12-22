@@ -93,17 +93,26 @@ class ParcelService(
      * Stores the encrypted dokumentpakke and checks the number of files in the ASiC and their size unpacked, before
      * anything is kept in memory. Only the sizes are used here: the files are read, and the signer checked, by
      * [getAttachments].
+     *
+     * A dokumentpakke that cannot be decrypted (not CMS, not encrypted for the adapter, or tampered with) or unpacked
+     * (not a zip, or truncated) is an error in the client's request.
      */
     fun receiveDokumentpakke(dokumentpakke: Part): Dokumentpakke {
         val encryptedAsic = newTempResource()
         ResourceUtils.copy(dokumentpakke.content(), encryptedAsic)
 
-        // Decrypted each time it is read
-        val asic =
-            decryptCMSDocument.decrypt(
-                DecryptCMSDocument.Input.builder().resource(encryptedAsic).keystoreHelper(keystoreHelper).build()
-            )
-        return Dokumentpakke(asic, unpackedSize(asic, maxDokumentpakkeFiles, maxDokumentpakkeBytes))
+        return try {
+            // Decrypted each time it is read
+            val asic =
+                decryptCMSDocument.decrypt(
+                    DecryptCMSDocument.Input.builder().resource(encryptedAsic).keystoreHelper(keystoreHelper).build()
+                )
+            Dokumentpakke(asic, unpackedSize(asic, maxDokumentpakkeFiles, maxDokumentpakkeBytes))
+        } catch (e: Exception) {
+            // The limits are reported as they are
+            if (e is ClientInputException || e is MessageTooLargeException) throw e
+            throw ClientInputException("The dokumentpakke could not be decrypted and unpacked", e)
+        }
     }
 
     /**
@@ -115,7 +124,7 @@ class ParcelService(
      * and returned once the signature is verified and the signer accepted. A signature that is invalid, or made by
      * anyone but [sender], is an error in the client's request. So is any other failure of commons-asic to read the
      * container: it is the client's input, and the library also fails with other runtime exceptions on a malformed
-     * manifest.
+     * manifest, or with an IOException (thrown unchecked) on a broken zip.
      */
     fun getAttachments(dokumentpakke: Dokumentpakke, sender: X509Certificate): List<Document> {
         val listener = LimitedAsicListener(maxDokumentpakkeFiles, maxDokumentpakkeBytes)
@@ -133,7 +142,7 @@ class ParcelService(
         }
         try {
             asicParser.parse(dokumentpakke.asic, listener, validator)
-        } catch (e: RuntimeException) {
+        } catch (e: Exception) {
             // The limits of the listener are reported as they are
             if (e is ClientInputException || e is MessageTooLargeException) throw e
             // The files read so far are only in the listener's memory, and are dropped with it

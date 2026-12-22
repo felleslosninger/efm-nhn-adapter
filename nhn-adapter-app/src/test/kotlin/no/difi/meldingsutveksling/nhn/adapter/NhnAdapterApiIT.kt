@@ -1208,6 +1208,31 @@ class NhnAdapterApiIT(
                 coVerify(exactly = 0) { mshInternalClient.postMessage(any(), any()) }
             }
 
+            it("returns 400 and sends nothing when the dokumentpakke is not CMS") {
+                sendOutgoing(
+                        dialogmeldingSbd(UUID.randomUUID(), UUID.randomUUID()),
+                        ByteArrayResource("dette er ikke CMS".toByteArray()),
+                    )
+                    .expectStatus()
+                    .isBadRequest
+                    .expectBody()
+                    .jsonPath("$.details")
+                    .isEqualTo("The dokumentpakke could not be decrypted and unpacked")
+
+                coVerify(exactly = 0) { mshInternalClient.postMessage(any(), any()) }
+            }
+
+            it("returns 400 and sends nothing when the encrypted dokumentpakke has been tampered with") {
+                val tampered =
+                    dokumentpakke().contentAsByteArray.also { it[it.size - 100] = (it[it.size - 100] + 1).toByte() }
+
+                sendOutgoing(dialogmeldingSbd(UUID.randomUUID(), UUID.randomUUID()), ByteArrayResource(tampered))
+                    .expectStatus()
+                    .isBadRequest
+
+                coVerify(exactly = 0) { mshInternalClient.postMessage(any(), any()) }
+            }
+
             it("returns 400 and sends nothing when the dokumentpakke has too many files") {
                 // limits.max-dokumentpakke-files is 100, and the hoveddokument is one of the files
                 val vedlegg =

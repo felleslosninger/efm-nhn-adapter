@@ -77,6 +77,14 @@ class GetAttachmentsTest :
                     .message shouldBe "The dokumentpakke is not a valid signed ASiC-E"
             }
 
+            it("rejects a truncated ASiC") {
+                val asic = signedAsic(sender, "a.txt").asic.contentAsByteArray
+                val truncated = Dokumentpakke(ByteArrayResource(asic.copyOf(asic.size / 2)), 0)
+
+                shouldThrow<ClientInputException> { parcelService.getAttachments(truncated, sender.certificate) }
+                    .message shouldBe "The dokumentpakke is not a valid signed ASiC-E"
+            }
+
             it("reports the limits of the listener as they are") {
                 shouldThrow<ClientInputException> {
                         parcelService.getAttachments(signedAsic(sender, "a.txt", "b.txt", "c.txt"), sender.certificate)
